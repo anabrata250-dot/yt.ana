@@ -476,9 +476,9 @@ body.theme-colorbox .video-card:nth-child(5n+3){border-left:3px solid #34d399}
 body.theme-colorbox .video-card:nth-child(5n+4){border-left:3px solid #60a5fa}
 body.theme-colorbox .video-card:nth-child(5n+5){border-left:3px solid #a78bfa}
 
-::-webkit-scrollbar{width:6px}
-::-webkit-scrollbar-track{background:transparent}
-::-webkit-scrollbar-thumb{background:var(--accent);border-radius:3px}
+/* ===== HIDE ALL SCROLLBARS ===== */
+*{scrollbar-width:none;-ms-overflow-style:none}
+*::-webkit-scrollbar{display:none;width:0;height:0}
 
 .checkbox-list{max-height:200px;overflow-y:auto;margin-bottom:15px}
 .checkbox-item{
@@ -758,12 +758,61 @@ function updateSyncStatus(status, text) {
   txt.textContent = text;
 }
 
+function ghHeaders() {
+  return {
+    'Authorization': 'token ' + ghConfig.token,
+    'Accept': 'application/vnd.github.v3+json',
+    'Content-Type': 'application/json',
+    'X-GitHub-Api-Version': '2022-11-28'
+  };
+}
+
+function encodeData(obj) {
+  const jsonStr = JSON.stringify(obj, null, 2);
+  // Use TextEncoder for reliable unicode handling
+  const bytes = new TextEncoder().encode(jsonStr);
+  let binary = '';
+  for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
+  return btoa(binary);
+}
+
+function decodeData(b64) {
+  const binary = atob(b64.replace(/\n/g, ''));
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  return JSON.parse(new TextDecoder().decode(bytes));
+}
+
+function ghApiUrl() {
+  return `https://api.github.com/repos/${ghConfig.username}/${ghConfig.repo}/contents/${ghConfig.file}`;
+}
+
+// Always fetch the latest SHA before any write
+async function fetchLatestSha() {
+  try {
+    const res = await fetch(ghApiUrl(), {
+      headers: ghHeaders(),
+      cache: 'no-store'
+    });
+    if (res.status === 404) return { sha: null, content: null };
+    if (!res.ok) {
+      const errBody = await res.text();
+      throw new Error(`HTTP ${res.status}: ${errBody}`);
+    }
+    const data = await res.json();
+    return { sha: data.sha, content: decodeData(data.content) };
+  } catch(e) {
+    console.error('fetchLatestSha error:', e);
+    throw e;
+  }
+}
+
 async function connectGitHub() {
   const u = document.getElementById('ghUsername').value.trim();
   const r = document.getElementById('ghRepo').value.trim();
   const t = document.getElementById('ghToken').value.trim();
   const f = document.getElementById('ghFile').value.trim() || 'vidvault-data.json';
-  
+
   if (!u || !r || !t) {
     showToast('❌ Fill in username, repo, and token!');
     return;
@@ -773,31 +822,35 @@ async function connectGitHub() {
   updateSyncStatus('syncing', 'Connecting...');
 
   try {
-    // Test connection by trying to get the file
-    const res = await fetch(`https://api.github.com/repos/${u}/${r}/contents/${f}`, {
-      headers: { 'Authorization': `Bearer ${t}`, 'Accept': 'application/vnd.github.v3+json' }
+    // First test: can we access the repo at all?
+    const testRes = await fetch(`https://api.github.com/repos/${u}/${r}`, {
+      headers: ghHeaders()
     });
+    if (!testRes.ok) {
+      const err = await testRes.json().catch(() => ({}));
+      throw new Error(err.message || `Cannot access repo (HTTP ${testRes.status}). Check username, repo name, and token permissions.`);
+    }
 
-    if (res.status === 404) {
-      // File doesn't exist yet - push current data
+    // Now try to get the file
+    const { sha, content } = await fetchLatestSha();
+
+    if (!sha) {
+      // File doesn't exist yet — create it with current local data
+      ghConfig.sha = null;
       await pushToGitHub(true);
       showToast('✅ Connected! Data uploaded to GitHub.');
-    } else if (res.ok) {
-      const data = await res.json();
-      ghConfig.sha = data.sha;
-      // Pull data from GitHub
-      const content = JSON.parse(atob(data.content));
-      if (content.videos) state.videos = content.videos;
-      if (content.playlists) state.playlists = content.playlists;
-      if (content.theme !== undefined) { state.theme = content.theme; applyThemeSilent(state.theme); }
+    } else {
+      // File exists — pull data from GitHub
+      ghConfig.sha = sha;
+      if (content && content.videos) state.videos = content.videos;
+      if (content && content.playlists) state.playlists = content.playlists;
+      if (content && content.theme !== undefined) { state.theme = content.theme; applyThemeSilent(state.theme); }
       localStorage.setItem('vidvault_data', JSON.stringify({
         videos: state.videos, playlists: state.playlists, theme: state.theme
       }));
       renderAll();
       lastSyncHash = getDataHash();
       showToast('✅ Connected! Data pulled from GitHub.');
-    } else {
-      throw new Error(`HTTP ${res.status}`);
     }
 
     saveGhConfig();
@@ -808,7 +861,7 @@ async function connectGitHub() {
   } catch(e) {
     console.error('GitHub connect error:', e);
     updateSyncStatus('error', 'Connection failed');
-    showToast('❌ Failed to connect: ' + e.message);
+    showToast('❌ ' + e.message);
   }
 }
 
@@ -822,45 +875,72 @@ function disconnectGitHub() {
   closeModal('githubSync');
 }
 
-async function pushToGitHub(isNew) {
-  if (!ghConfig.token || isSyncing) return;
+async function pushToGitHub(isNew, retryCount) {
+  if (!ghConfig.token) return;
+  retryCount = retryCount || 0;
+  if (retryCount > 3) {
+    updateSyncStatus('error', 'Push failed after retries');
+    showToast('❌ Sync failed after multiple retries');
+    isSyncing = false;
+    return;
+  }
+
   isSyncing = true;
-  updateSyncStatus('syncing', 'Pushing...');
+  updateSyncStatus('syncing', retryCount > 0 ? `Retrying (${retryCount})...` : 'Pushing...');
 
   try {
-    const content = btoa(unescape(encodeURIComponent(JSON.stringify({
-      videos: state.videos, playlists: state.playlists, theme: state.theme,
-      lastModified: Date.now()
-    }, null, 2))));
-
-    const body = {
-      message: `VidVault sync ${new Date().toISOString()}`,
-      content: content
-    };
-    if (ghConfig.sha && !isNew) body.sha = ghConfig.sha;
-
-    const res = await fetch(
-      `https://api.github.com/repos/${ghConfig.username}/${ghConfig.repo}/contents/${ghConfig.file}`,
-      {
-        method: 'PUT',
-        headers: {
-          'Authorization': `Bearer ${ghConfig.token}`,
-          'Accept': 'application/vnd.github.v3+json',
-          'Content-Type': 'application/json'
-        },
-        body: JSON.stringify(body)
+    // ALWAYS fetch latest SHA before writing (prevents 409 conflicts)
+    if (!isNew) {
+      try {
+        const latest = await fetchLatestSha();
+        if (latest.sha) {
+          ghConfig.sha = latest.sha;
+          saveGhConfig();
+        }
+      } catch(e) {
+        console.warn('Could not fetch latest SHA, using cached:', e);
       }
-    );
-
-    if (res.status === 409) {
-      // Conflict - pull first then retry
-      await pullFromGitHub();
-      isSyncing = false;
-      await pushToGitHub(false);
-      return;
     }
 
-    if (!res.ok) throw new Error(`Push failed: HTTP ${res.status}`);
+    const payload = {
+      videos: state.videos,
+      playlists: state.playlists,
+      theme: state.theme,
+      lastModified: Date.now()
+    };
+
+    const body = {
+      message: 'VidVault sync ' + new Date().toISOString(),
+      content: encodeData(payload)
+    };
+
+    // Include SHA if file exists (required for updates)
+    if (ghConfig.sha) {
+      body.sha = ghConfig.sha;
+    }
+
+    const res = await fetch(ghApiUrl(), {
+      method: 'PUT',
+      headers: ghHeaders(),
+      body: JSON.stringify(body)
+    });
+
+    if (res.status === 409 || res.status === 422) {
+      // SHA conflict — fetch fresh SHA and retry
+      console.warn('SHA conflict, fetching fresh SHA and retrying...');
+      isSyncing = false;
+      const latest = await fetchLatestSha();
+      if (latest.sha) {
+        ghConfig.sha = latest.sha;
+        saveGhConfig();
+      }
+      return pushToGitHub(false, retryCount + 1);
+    }
+
+    if (!res.ok) {
+      const errBody = await res.json().catch(() => ({}));
+      throw new Error(errBody.message || `HTTP ${res.status}`);
+    }
 
     const data = await res.json();
     ghConfig.sha = data.content.sha;
@@ -869,54 +949,48 @@ async function pushToGitHub(isNew) {
     updateSyncStatus('connected', `Synced • ${new Date().toLocaleTimeString()}`);
   } catch(e) {
     console.error('Push error:', e);
-    updateSyncStatus('error', 'Push failed');
+    updateSyncStatus('error', 'Push failed: ' + e.message);
   }
   isSyncing = false;
 }
 
 async function pullFromGitHub() {
-  if (!ghConfig.token || isSyncing) return;
+  if (!ghConfig.token) return;
+  if (isSyncing) return;
   isSyncing = true;
   updateSyncStatus('syncing', 'Pulling...');
 
   try {
-    const res = await fetch(
-      `https://api.github.com/repos/${ghConfig.username}/${ghConfig.repo}/contents/${ghConfig.file}`,
-      {
-        headers: {
-          'Authorization': `Bearer ${ghConfig.token}`,
-          'Accept': 'application/vnd.github.v3+json'
-        },
-        cache: 'no-store'
-      }
-    );
+    const { sha, content } = await fetchLatestSha();
 
-    if (!res.ok) throw new Error(`Pull failed: HTTP ${res.status}`);
+    if (!sha) {
+      // File doesn't exist on remote
+      updateSyncStatus('connected', 'Remote empty');
+      isSyncing = false;
+      return;
+    }
 
-    const data = await res.json();
-    
     // Check if SHA changed (meaning remote was updated)
-    if (data.sha !== ghConfig.sha) {
-      ghConfig.sha = data.sha;
+    if (sha !== ghConfig.sha) {
+      ghConfig.sha = sha;
       saveGhConfig();
 
-      const content = JSON.parse(decodeURIComponent(escape(atob(data.content))));
-      
-      // Merge: remote wins if different
-      state.videos = content.videos || [];
-      state.playlists = content.playlists || [];
-      if (content.theme !== undefined && content.theme !== state.theme) {
-        state.theme = content.theme;
-        applyThemeSilent(state.theme);
+      if (content) {
+        state.videos = content.videos || [];
+        state.playlists = content.playlists || [];
+        if (content.theme !== undefined && content.theme !== state.theme) {
+          state.theme = content.theme;
+          applyThemeSilent(state.theme);
+        }
+
+        localStorage.setItem('vidvault_data', JSON.stringify({
+          videos: state.videos, playlists: state.playlists, theme: state.theme
+        }));
+
+        lastSyncHash = getDataHash();
+        renderAll();
+        renderThemeGrid();
       }
-      
-      localStorage.setItem('vidvault_data', JSON.stringify({
-        videos: state.videos, playlists: state.playlists, theme: state.theme
-      }));
-      
-      lastSyncHash = getDataHash();
-      renderAll();
-      renderThemeGrid();
     }
 
     updateSyncStatus('connected', `Synced • ${new Date().toLocaleTimeString()}`);
@@ -929,15 +1003,12 @@ async function pullFromGitHub() {
 
 function startAutoSync() {
   if (syncInterval) clearInterval(syncInterval);
-  // Poll every 30 seconds
   syncInterval = setInterval(async () => {
-    if (!ghConfig.token) return;
+    if (!ghConfig.token || isSyncing) return;
     const currentHash = getDataHash();
     if (currentHash !== lastSyncHash) {
-      // Local changes - push
       await pushToGitHub(false);
     } else {
-      // No local changes - pull to check remote
       await pullFromGitHub();
     }
   }, 30000);
@@ -949,11 +1020,12 @@ async function manualSync() {
     openModal('githubSync');
     return;
   }
-  showToast('🔄 Syncing...');
-  const currentHash = getDataHash();
-  if (currentHash !== lastSyncHash) {
-    await pushToGitHub(false);
+  if (isSyncing) {
+    showToast('⏳ Sync already in progress...');
+    return;
   }
+  showToast('🔄 Syncing...');
+  await pushToGitHub(false);
   await pullFromGitHub();
   showToast('✅ Sync complete!');
 }
@@ -962,7 +1034,7 @@ async function manualSync() {
 let pushTimer = null;
 function debouncedPush() {
   if (pushTimer) clearTimeout(pushTimer);
-  pushTimer = setTimeout(() => pushToGitHub(false), 2000);
+  pushTimer = setTimeout(() => { if (!isSyncing) pushToGitHub(false); }, 3000);
 }
 
 function updateGhModal() {
